@@ -1,0 +1,3 @@
+# Discover all repositories of this organization each time. Exclusions are explicit.
+organization: pyrlyn
+exclude: []
