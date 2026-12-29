@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from pyrlyn_checker.checks import cue, external_pr, obsidian, website, guarded
-from pyrlyn_checker.cli import exit_code, main, render_report
+from pyrlyn_checker.cli import exit_code, main, render_report, select_repositories
 from pyrlyn_checker.github import AccessError, GitHubSnapshot, discover, pages
 from pyrlyn_checker.model import Config, ConfigError, Finding, Repo, Report
 
@@ -31,6 +31,8 @@ class Fixture:
         self.files = files
     def paths(self) -> set[str]:
         return set(self.files)
+    def all_paths(self) -> set[str]:
+        return self.paths()
     def read(self, path: str) -> str:
         return self.files[path]
 
@@ -59,9 +61,21 @@ class Tests(unittest.TestCase):
     def test_bad_config(self) -> None:
         for bad in ("organization: x\norganization: y", "organization: pyrlyn\nexclude: [foo, PYRLYN/FOO]",
                     "organization: pyrlyn\nexclude: [other/foo]", "organization: pyrlyn\nexclude: ../x",
-                    "organization: pyrlyn\nextra: true", "organization: pyrlyn\nexclude: ['..']"):
+                    "organization: pyrlyn\nextra: true", "organization: pyrlyn\nvisibility: all", "organization: pyrlyn\nexclude: ['..']"):
             with self.subTest(bad=bad), self.assertRaises(ConfigError):
                 Config.parse(bad)
+
+    def test_public_scope(self) -> None:
+        repos = [Repo("pyrlyn/hidden", "main", "private", False), Repo("pyrlyn/internal", "main", "internal", False),
+                 Repo("pyrlyn/unknown", "main", "unknown", False), Repo("pyrlyn/keep", "main", "public", True),
+                 Repo("pyrlyn/skip", "main", "public", False)]
+        config = Config.parse("organization: pyrlyn\nvisibility: public\nexclude: [skip]")
+        selected, manual, count = select_repositories(config, repos)
+        self.assertEqual([r.full_name for r in selected], ["pyrlyn/keep"])
+        self.assertEqual(manual, ["pyrlyn/skip"])
+        self.assertEqual(count, 3)
+        with self.assertRaises(ConfigError):
+            select_repositories(Config.parse("organization: pyrlyn\nexclude: [hidden]"), repos)
 
     def test_pagination_and_archives(self) -> None:
         prefix = "orgs/pyrlyn/repos?type=all&sort=full_name&per_page=100&page="
@@ -81,10 +95,27 @@ class Tests(unittest.TestCase):
         self.assertEqual(website(snap).status, "PASS")
 
     def test_missing_checks(self) -> None:
-        snap = Fixture({})
+        snap = Fixture({".github/README.md":"repo metadata", "CHANGELOG.md":"change log"})
         self.assertEqual(cue(snap).status, "FAIL")
         self.assertEqual(obsidian(snap).status, "FAIL")
         self.assertEqual(website(snap).status, "FAIL")
+
+    def test_no_github_skips_ci_and_website(self) -> None:
+        snap = Fixture({"README.md": "project"})
+        self.assertEqual(cue(snap).status, "SKIP")
+        self.assertEqual(website(snap).status, "SKIP")
+        self.assertEqual(obsidian(snap).status, "SKIP")
+        self.assertEqual(cue(Fixture({})).status, "UNKNOWN")
+        self.assertEqual(website(Fixture({})).status, "UNKNOWN")
+        report = Report("x", "main", "sha", False, (cue(snap), website(snap)), "public")
+        self.assertEqual(exit_code([report], False), 0)
+        self.assertIn("2 SKIP", render_report("pyrlyn", [report], 1, [], False, True))
+
+    def test_obsidian_scope(self) -> None:
+        only_readme = Fixture({"README.MD": "project", "docs/readme.md": "index", "src/test.py":"code"})
+        self.assertEqual(obsidian(only_readme).status, "SKIP")
+        self.assertEqual(obsidian(Fixture({"README.md":"readme", "LICENSE.MD":"license"})).status, "FAIL")
+        self.assertEqual(obsidian(Fixture({})).status, "UNKNOWN")
 
     def test_bad_docs(self) -> None:
         snap = Fixture({**VALID, "docs/Home.md": VALID["docs/Home.md"]+"\n[broken](lost.md)"})
@@ -96,8 +127,21 @@ class Tests(unittest.TestCase):
 
     def test_public_no_restriction(self) -> None:
         repo = Repo("pyrlyn/rtok", "main", "public", False)
-        finding = external_pr(Fake({"repos/pyrlyn/rtok/interaction-limits": {}}), repo, "pyrlyn", {}, None)
+        disabled = {"enabled": False, "max_open_pull_requests": 1, "include_drafts": False}
+        finding = external_pr(Fake({"repos/pyrlyn/rtok/interaction-limits": {},
+            "orgs/pyrlyn/interaction-limits/pulls/creation-cap": disabled,
+            "repos/pyrlyn/rtok/interaction-limits/pulls/creation-cap": disabled}), repo, "pyrlyn", {}, None)
         self.assertEqual(finding.status, "FAIL")
+
+    def test_creation_cap_not_membership_ban(self) -> None:
+        repo = Repo("pyrlyn/rtok", "main", "public", False)
+        base = "repos/pyrlyn/rtok/interaction-limits"
+        org = "orgs/pyrlyn/interaction-limits/pulls/creation-cap"
+        positive = {"enabled": True, "max_open_pull_requests": 1, "include_drafts": True}
+        zero = {**positive, "max_open_pull_requests": 0}
+        for cap, expected in ((positive, "FAIL"), (zero, "UNKNOWN"), (AccessError("403"), "UNKNOWN")):
+            finding = external_pr(Fake({base: {}, org: positive, base+"/pulls/creation-cap": cap}), repo, "pyrlyn", {}, None)
+            self.assertEqual(finding.status, expected)
 
     def test_org_limit_overrides_repo(self) -> None:
         repo = Repo("pyrlyn/rtok", "main", "public", False)
@@ -110,8 +154,8 @@ class Tests(unittest.TestCase):
 
     def test_expired_limit(self) -> None:
         repo = Repo("pyrlyn/rtok", "main", "public", False)
-        finding = external_pr(Fake({}), repo, "pyrlyn", {"limit":"collaborators_only","expires_at":"2026-01-01T00:00:00Z"},
-                              None, datetime(2026, 12, 29, tzinfo=timezone.utc))
+        finding = external_pr(Fake({"repos/pyrlyn/rtok/interaction-limits/pulls/creation-cap": {"enabled":False,"max_open_pull_requests":1,"include_drafts":False}}), repo, "pyrlyn", {"limit":"collaborators_only","expires_at":"2026-01-01T00:00:00Z"},
+                              None, datetime(2026, 12, 29, tzinfo=timezone.utc), ("disabled", False))
         self.assertEqual(finding.status, "FAIL")
 
     def test_outside_collaborators(self) -> None:
@@ -150,17 +194,21 @@ class Tests(unittest.TestCase):
         self.assertIn("Non-public repository details redacted: 1", human)
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory)/"repos.yaml"
-            config.write_text("organization: pyrlyn\nexclude: [excluded-secret]")
+            config.write_text("organization: pyrlyn\nvisibility: public\nexclude: [public-skip]")
             report = Path(directory)/"audit.json"
             repos = [Repo("pyrlyn/hidden-secret","private-ref","private",False), Repo("pyrlyn/public","main","public",False),
-                     Repo("pyrlyn/excluded-secret","main","private",False)]
-            with patch("pyrlyn_checker.cli.github_token",return_value="token"), patch("pyrlyn_checker.cli.discover",return_value=repos), patch("pyrlyn_checker.cli.audit",side_effect=[hidden,public]), patch("pyrlyn_checker.cli.Github.get",return_value={}), redirect_stdout(io.StringIO()):
+                     Repo("pyrlyn/excluded-secret","main","private",False), Repo("pyrlyn/public-skip","main","public",False)]
+            with patch("pyrlyn_checker.cli.github_token",return_value="token"), patch("pyrlyn_checker.cli.discover",return_value=repos), patch("pyrlyn_checker.cli.audit",return_value=public) as audit_mock, patch("pyrlyn_checker.cli.Github.get",return_value={}), redirect_stdout(io.StringIO()):
                 code = main(["--config",str(config),"--output",str(report),"--format","json","--public-report"])
-            self.assertEqual(code, 2)
+            self.assertEqual(code, 1)
+            self.assertEqual(audit_mock.call_count, 1)
+            self.assertEqual(audit_mock.call_args.args[1].full_name, "pyrlyn/public")
             raw = report.read_text()
             for secret in ("hidden-secret", "private-ref", "secret-sha", "secret-detail", "secret-path", "secret-api-error", "excluded-secret"):
                 self.assertNotIn(secret, raw)
-            self.assertEqual(json.loads(raw)["redacted_non_public"]["repositories"], 1)
+            self.assertEqual(json.loads(raw)["redacted_non_public"]["repositories"], 0)
+            self.assertEqual(json.loads(raw)["non_public_excluded"], 2)
+            self.assertEqual(json.loads(raw)["manual_public_exclusions"], 1)
             with patch("pyrlyn_checker.cli.github_token", return_value="token"), patch("pyrlyn_checker.cli.discover",side_effect=AccessError("secret-discovery-identifier")), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
                 main(["--config",str(config),"--output",str(report),"--public-report"])
             self.assertNotIn("secret-discovery-identifier", out.getvalue()+err.getvalue()+report.read_text())

@@ -8,7 +8,7 @@ from typing import Callable, Literal, Mapping, cast
 import yaml
 from yaml.nodes import MappingNode, Node
 
-Status = Literal["PASS", "FAIL", "UNKNOWN"]
+Status = Literal["PASS", "FAIL", "UNKNOWN", "SKIP"]
 
 
 class ConfigError(ValueError):
@@ -80,16 +80,19 @@ ORG = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 class Config:
     organization: str
     exclude: tuple[str, ...]
+    visibility: Literal["public"] = "public"
 
     @classmethod
     def parse(cls, text: str) -> Config:
         try:
             data = mapping(load_yaml(text))
-            if set(data) - {"organization", "exclude"}:
-                raise ConfigError("Allowed keys: organization, exclude")
+            if set(data) - {"organization", "exclude", "visibility"}:
+                raise ConfigError("Allowed keys: organization, visibility, exclude")
             org = get_string(data, "organization")
             if not ORG.fullmatch(org):
                 raise ConfigError("Invalid organization")
+            if data.get("visibility", "public") != "public":
+                raise ConfigError("visibility must be public")
             names: list[str] = []
             for entry in sequence(data.get("exclude", [])):
                 name = string(entry)

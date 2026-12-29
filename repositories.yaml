@@ -1,3 +1,5 @@
-# Discover all repositories of this organization each time. Exclusions are explicit.
+# Discover the organization each time; audit only public repositories.
+# Explicit exclusions must be public repositories.
 organization: pyrlyn
+visibility: public
 exclude: []
