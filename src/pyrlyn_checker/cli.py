@@ -9,13 +9,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 
-from .checks import audit
+from .checks import audit, creation_cap
 from .github import AccessError, Github, discover
-from .model import Config, ConfigError, Finding, Report, mapping
+from .model import Config, ConfigError, Finding, Repo, Report, mapping
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Read-only audit of every repository in a configured GitHub organization")
+    p = argparse.ArgumentParser(description="Read-only audit of public repositories in a configured GitHub organization")
     p.add_argument("--config", type=Path, default=Path("repositories.yaml"))
     p.add_argument("--format", choices=("text", "json", "markdown"), default="text", help="Report format")
     p.add_argument("--json", action="store_true", help="Alias for --format json")
@@ -58,33 +58,46 @@ def advice(finding: Finding) -> str:
     return REMEDIATION[finding.check]
 
 
+def select_repositories(config: Config, repos: list[Repo]) -> tuple[list[Repo], list[str], int]:
+    """Audit public repositories only. Never return non-public identifiers as exclusions."""
+    public = [r for r in repos if r.visibility == config.visibility]
+    exclude = set(config.exclude)
+    known = {r.full_name.partition("/")[2].casefold() for r in public}
+    if unknown_excludes := sorted(exclude - known):
+        raise ConfigError(f"Unknown excluded public repositories: {', '.join(unknown_excludes)}")
+    manual = [r.full_name for r in public if r.full_name.partition("/")[2].casefold() in exclude]
+    selected = [r for r in public if r.full_name not in manual]
+    return selected, manual, len(repos) - len(public)
+
+
 def render_report(org: str, reports: list[Report], discovered: int, excluded: list[str], incomplete: bool, markdown: bool,
-                  public_report: bool = False) -> str:
+                  public_report: bool = False, non_public_excluded: int = 0) -> str:
     heading = "# " if markdown else ""
-    problem = [r for r in reports if any(f.status != "PASS" for f in r.findings)]
-    counts = {s: sum(f.status == s for r in reports for f in r.findings) for s in ("PASS", "FAIL", "UNKNOWN")}
+    problem = [r for r in reports if any(f.status in ("FAIL", "UNKNOWN") for f in r.findings)]
+    counts = {s: sum(f.status == s for r in reports for f in r.findings) for s in ("PASS", "FAIL", "UNKNOWN", "SKIP")}
     failed_repos = sum(any(f.status == "FAIL" for f in r.findings) for r in reports)
     unknown_repos = sum(any(f.status == "UNKNOWN" for f in r.findings) for r in reports)
     lines = [f"{heading}{org} — Repository standards audit",
-             f"Repos: {discovered} discovered · {len(reports)} audited · {len(excluded)} excluded",
-             f"Repositories: {len(reports)-len(problem)} all-pass · {failed_repos} with failures · {unknown_repos} with unknowns (may overlap)",
-             f"Checks: {counts['PASS']} PASS · {counts['FAIL']} FAIL · {counts['UNKNOWN']} UNKNOWN"]
+             f"Repos: {discovered} discovered · {len(reports)} audited · {len(excluded)+non_public_excluded} excluded",
+             f"Exclusions: {non_public_excluded} non-public (visibility policy) · {len(excluded)} manual public",
+             f"Repositories: {len(reports)-len(problem)} passing applicable checks · {failed_repos} with failures · {unknown_repos} with unknowns (may overlap)",
+             f"Checks: {counts['PASS']} PASS · {counts['FAIL']} FAIL · {counts['UNKNOWN']} UNKNOWN · {counts['SKIP']} SKIP"]
     if excluded and not public_report:
         lines.append("Excluded: " + ", ".join(excluded))
     if public_report:
         hidden = [r for r in reports if r.visibility != "public"]
         lines.append(f"Non-public repository details redacted: {len(hidden)} audited; aggregate checks: "
                      + ", ".join(f"{status} {sum(f.status == status for r in hidden for f in r.findings)}"
-                                 for status in ("PASS", "FAIL", "UNKNOWN")))
+                                 for status in ("PASS", "FAIL", "UNKNOWN", "SKIP")))
         problem = [r for r in problem if r.visibility == "public"]
     if incomplete:
         lines.append("WARNING: public-only discovery is incomplete.")
     if not problem:
-        lines.append("\nAll reported repositories pass." if public_report else "\nAll audited repositories pass.")
+        lines.append("\nAll reported applicable checks pass." if public_report else "\nAll audited applicable checks pass.")
     for report in problem:
         lines.extend(["", f"{'## ' if markdown else ''}{report.repository} ({report.ref}{', archived' if report.archived else ''})"])
         for f in report.findings:
-            if f.status == "PASS":
+            if f.status in ("PASS", "SKIP"):
                 continue
             # Repository content is untrusted. Keep report lines bounded and prevent raw HTML in Actions Markdown.
             import html
@@ -107,35 +120,32 @@ def main(argv: list[str] | None = None) -> int:
             raise AccessError("An organization-wide read token is required; use --gh or CHECKER_GITHUB_TOKEN")
         api = Github(token)
         repos = discover(api, config.organization)
-        exclude = set(config.exclude)
-        known = {r.full_name.partition("/")[2].casefold() for r in repos}
-        unknown_excludes = sorted(exclude - known)
-        if unknown_excludes:
-            raise ConfigError(f"Unknown excluded repositories: {', '.join(unknown_excludes)}")
-        selected = [r for r in repos if r.full_name.partition("/")[2].casefold() not in exclude]
+        selected, excluded, non_public_excluded = select_repositories(config, repos)
         org_limit: object = {}
         org_error: str | None = None
         try:
             org_limit = mapping(api.get(f"orgs/{config.organization}/interaction-limits"))
         except (AccessError, KeyError, ValueError, TypeError) as exc:
             org_error = str(exc)
+        org_cap = creation_cap(api, f"orgs/{config.organization}/interaction-limits/pulls/creation-cap")
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            reports = list(pool.map(lambda r: audit(api, r, config.organization, org_limit, org_error), selected))
-        counts = {s: sum(f.status == s for r in reports for f in r.findings) for s in ("PASS", "FAIL", "UNKNOWN")}
+            reports = list(pool.map(lambda r: audit(api, r, config.organization, org_limit, org_error, org_cap), selected))
+        counts = {s: sum(f.status == s for r in reports for f in r.findings) for s in ("PASS", "FAIL", "UNKNOWN", "SKIP")}
         incomplete = not bool(token)
         code = exit_code(reports, incomplete)
-        excluded = [r.full_name for r in repos if r not in selected]
         private = [r for r in reports if r.visibility != "public"]
         visible = [r for r in reports if not args.public_report or r.visibility == "public"]
         data = {"organization": config.organization, "discovered": len(repos),
-                "excluded": len(excluded) if args.public_report else excluded,
+                "excluded": len(excluded)+non_public_excluded,
+                "manual_public_exclusions": len(excluded) if args.public_report else excluded,
+                "non_public_excluded": non_public_excluded,
                 "public_only_incomplete": incomplete, "audited": len(reports), "checks": counts, "exit_code": code,
-                "repositories": [{**asdict(r), "findings": [{**asdict(f), "remediation": advice(f) if f.status != "PASS" else None} for f in r.findings]} for r in visible]}
+                "repositories": [{**asdict(r), "findings": [{**asdict(f), "remediation": advice(f) if f.status in ("FAIL", "UNKNOWN") else None} for f in r.findings]} for r in visible]}
         if args.public_report:
             data["redacted_non_public"] = {
                 "repositories": len(private),
                 "checks": {status: sum(f.status == status for r in private for f in r.findings)
-                           for status in ("PASS", "FAIL", "UNKNOWN")},
+                           for status in ("PASS", "FAIL", "UNKNOWN", "SKIP")},
             }
         rendered = json.dumps(data, indent=2, ensure_ascii=False)
         if args.output:
@@ -144,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
             print(rendered)
         else:
             print(render_report(config.organization, reports, len(repos),
-                                excluded, incomplete, args.format == "markdown", args.public_report))
+                                excluded, incomplete, args.format == "markdown", args.public_report, non_public_excluded))
         return code
     except (AccessError, ConfigError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         message = ("checker: audit initialization or discovery failed; inspect a private local run for details"

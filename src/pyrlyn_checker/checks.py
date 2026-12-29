@@ -25,7 +25,18 @@ def jobs(text: str) -> dict[str, object]:
     return mapping(doc.get("jobs"))
 
 
+def github_scope(snapshot: Snapshot, check: str) -> Finding | None:
+    all_paths = snapshot.all_paths()
+    if not all_paths:
+        return Finding(check, "UNKNOWN", "Empty Git tree; cannot establish .github/ applicability")
+    if not any(p.startswith(".github/") for p in all_paths):
+        return Finding(check, "SKIP", "No tracked paths under .github/; check not applicable")
+    return None
+
+
 def cue(snapshot: Snapshot) -> Finding:
+    if skipped := github_scope(snapshot, "cue"):
+        return skipped
     paths = snapshot.paths()
     source = sorted(p for p in paths if p.startswith("ci/cue/") and p.endswith(".cue")
                     and "/cue.mod/" not in p)
@@ -60,6 +71,11 @@ def cue(snapshot: Snapshot) -> Finding:
 
 
 def obsidian(snapshot: Snapshot) -> Finding:
+    tracked = snapshot.all_paths()
+    if not tracked:
+        return Finding("obsidian", "UNKNOWN", "Empty Git tree; cannot establish Markdown applicability")
+    if not any(p.lower().endswith(".md") and posixpath.basename(p).casefold() != "readme.md" for p in tracked):
+        return Finding("obsidian", "SKIP", "No tracked Markdown files other than README.md; check not applicable")
     paths = snapshot.paths()
     docs = sorted(p for p in paths if p.startswith("docs/") and p.lower().endswith(".md"))
     index = next((p for p in ("docs/Home.md", "docs/README.md", "docs/index.md", "docs/home.md") if p in paths), None)
@@ -105,6 +121,8 @@ def obsidian(snapshot: Snapshot) -> Finding:
 
 
 def website(snapshot: Snapshot) -> Finding:
+    if skipped := github_scope(snapshot, "website"):
+        return skipped
     paths = snapshot.paths()
     invalid: list[str] = []
     for path in workflows(paths):
@@ -149,8 +167,36 @@ def website(snapshot: Snapshot) -> Finding:
     return Finding("website", "FAIL", "; ".join(invalid) or "No supported website publication workflow found")
 
 
+def creation_cap(api: Api, path: str) -> tuple[str, bool | None]:
+    """Read-only diagnostic. True means a possible zero cap, not proven membership enforcement."""
+    try:
+        value = mapping(api.get(path))
+        enabled, maximum, drafts = value.get("enabled"), value.get("max_open_pull_requests"), value.get("include_drafts")
+        if not isinstance(enabled, bool) or type(maximum) is not int or not isinstance(drafts, bool) or maximum < 0:
+            raise ValueError("Invalid creation-cap metadata")
+        detail = f"enabled={str(enabled).lower()}, max_open={maximum}, include_drafts={str(drafts).lower()}"
+        return detail, bool(enabled and maximum == 0 and drafts)
+    except (AccessError, KeyError, ValueError, TypeError, OSError):
+        return "unavailable (admin-level API access may be required)", None
+
+
+def no_temporary_limit(api: Api, repo: Repo, org: str, provenance: str, reason: str,
+                       org_cap: tuple[str, bool | None] | None) -> Finding:
+    org_path = f"orgs/{org}/interaction-limits/pulls/creation-cap"
+    repo_path = f"repos/{repo.full_name}/interaction-limits/pulls/creation-cap"
+    org_detail, org_zero = org_cap if org_cap is not None else creation_cap(api, org_path)
+    repo_detail, repo_zero = creation_cap(api, repo_path)
+    detail = f"{reason}; organization PR creation cap: {org_detail}; repository PR creation cap: {repo_detail}"
+    evidence = (provenance, org_path, repo_path)
+    if org_zero is None or repo_zero is None:
+        return Finding("external_pr", "UNKNOWN", detail + "; cap evidence incomplete", evidence)
+    if org_zero or repo_zero:
+        return Finding("external_pr", "UNKNOWN", detail + "; zero cap does not establish member-only access or bypass behavior", evidence)
+    return Finding("external_pr", "FAIL", detail + "; no membership-only PR restriction", evidence)
+
+
 def external_pr(api: Api, repo: Repo, org: str, org_limit: object, org_error: str | None,
-                now: datetime | None = None) -> Finding:
+                now: datetime | None = None, org_cap: tuple[str, bool | None] | None = None) -> Finding:
     # A private repository with no outside collaborators is restricted to authorized members.
     # A public repo is not restricted by CODEOWNERS, a CLA, merge rules or ordinary PR rate limits.
     if repo.visibility == "internal":
@@ -166,14 +212,14 @@ def external_pr(api: Api, repo: Repo, org: str, org_limit: object, org_error: st
             provenance = f"repos/{repo.full_name}/interaction-limits"
             effective = mapping(api.get(provenance))
         if effective.get("limit") != "collaborators_only":
-            return Finding("external_pr", "FAIL", "Public repository does not restrict opening PRs to collaborators", (provenance,))
+            return no_temporary_limit(api, repo, org, provenance, "Public repository does not restrict opening PRs to collaborators", org_cap)
         expires = effective.get("expires_at")
         if not isinstance(expires, str):
             return Finding("external_pr", "UNKNOWN", "Interaction restriction has no verifiable expiration", (provenance,))
         try:
             expiry = datetime.fromisoformat(expires.replace("Z", "+00:00"))
             if expiry <= (now or datetime.now(timezone.utc)):
-                return Finding("external_pr", "FAIL", "Collaborators-only interaction restriction expired", (provenance,))
+                return no_temporary_limit(api, repo, org, provenance, "Collaborators-only interaction restriction expired", org_cap)
         except (ValueError, TypeError):
             return Finding("external_pr", "UNKNOWN", "Invalid expiration on interaction restriction", (provenance,))
     elif repo.visibility != "private":
@@ -194,7 +240,8 @@ def guarded(name: str, fn: Callable[[], Finding]) -> Finding:
         return Finding(name, "UNKNOWN", str(exc))
 
 
-def audit(api: Api, repo: Repo, org: str, org_limit: object, org_error: str | None) -> Report:
+def audit(api: Api, repo: Repo, org: str, org_limit: object, org_error: str | None,
+          org_cap: tuple[str, bool | None] | None = None) -> Report:
     sha: str | None = None
     findings: list[Finding] = []
     try:
@@ -204,5 +251,5 @@ def audit(api: Api, repo: Repo, org: str, org_limit: object, org_error: str | No
             findings.append(guarded(name, lambda: check(snap)))
     except (AccessError, ValueError, KeyError, TypeError) as exc:
         findings.extend(Finding(name, "UNKNOWN", f"Snapshot unavailable: {exc}") for name in CHECKS[:3])
-    findings.append(guarded("external_pr", lambda: external_pr(api, repo, org, org_limit, org_error)))
+    findings.append(guarded("external_pr", lambda: external_pr(api, repo, org, org_limit, org_error, org_cap=org_cap)))
     return Report(repo.full_name, repo.default_branch, sha, repo.archived, tuple(findings), repo.visibility)

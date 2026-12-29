@@ -30,7 +30,7 @@ class Github:
         if self.exhausted.is_set():
             raise AccessError("GitHub API rate limit exhausted; remaining checks unverified")
         headers = {"Accept": "application/vnd.github+json", "User-Agent": "pyrlyn-checker",
-                   "X-GitHub-Api-Version": "2022-11-28"}
+                   "X-GitHub-Api-Version": "2026-03-10" if path.endswith("/pulls/creation-cap") else "2022-11-28"}
         if self.token:
             headers["Authorization"] = "Bearer " + self.token
         request = urllib.request.Request("https://api.github.com/" + path.lstrip("/"), headers=headers, method="GET")
@@ -82,6 +82,7 @@ def discover(api: Api, org: str) -> list[Repo]:
 class Snapshot(Protocol):
     sha: str
     def paths(self) -> set[str]: ...
+    def all_paths(self) -> set[str]: ...
     def read(self, path: str) -> str: ...
 
 
@@ -92,6 +93,7 @@ class GitHubSnapshot:
     sha: str
     blobs: dict[str, tuple[str, int]]
     cache: dict[str, str] = field(default_factory=dict)
+    tracked_paths: set[str] = field(default_factory=set)
 
     @classmethod
     def open(cls, api: Api, repo: Repo) -> GitHubSnapshot:
@@ -105,18 +107,25 @@ class GitHubSnapshot:
         if response.get("truncated") is not False:
             raise AccessError("Git tree incomplete or truncated")
         files: dict[str, tuple[str, int]] = {}
+        tracked: set[str] = set()
         for value in sequence(response["tree"]):
             row = mapping(value)
+            tracked.add(get_string(row, "path"))
             if row.get("type") != "blob" or row.get("mode") == "120000":
                 continue
             size = row.get("size")
             if not isinstance(size, int):
                 raise AccessError("Blob size unavailable")
             files[get_string(row, "path")] = (get_string(row, "sha"), size)
-        return cls(api, repo.full_name, sha, files)
+        if not tracked:
+            raise AccessError("Empty Git tree; no content evidence")
+        return cls(api, repo.full_name, sha, files, tracked_paths=tracked)
 
     def paths(self) -> set[str]:
         return set(self.blobs)
+
+    def all_paths(self) -> set[str]:
+        return self.tracked_paths or self.paths()
 
     def read(self, path: str) -> str:
         if path in self.cache:
