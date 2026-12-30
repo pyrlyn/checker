@@ -1,4 +1,4 @@
-# Pyrlyn Checker
+<h1><picture><source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg"><img src="assets/logo.svg" width="32" height="32" align="absmiddle" alt=""></picture> Pyrlyn Checker</h1>
 
 Read-only Python CLI for auditing public repositories in a configured GitHub organization. It never changes repository settings, code, workflows, access, or exclusions.
 
