@@ -10,3 +10,4 @@ The checker is an organization-wide, public-repository-only read-only audit for 
 
 - [Rules and evidence](Rules.md)
 - [Operation and credentials](Operation.md)
+- [Remaining work](remaining-work.md)
