@@ -47,6 +47,10 @@ HTTP/authentication/rate-limit failures, missing evidence and truncated snapshot
 
 The generated GitHub Actions workflow runs daily at 05:15 UTC and supports **Run workflow** at any time. It uses identical audit/report logic for both events and writes the readable list to the job summary. It uses Ubuntu Linux only. Because this repository is public, both events use `--public-report` to redact all non-public repository identifiers, refs, SHAs, evidence, findings and exclusion names; only aggregate counts of non-public exclusions appear. No unredacted report or JSON artifact is published. Run locally with the default private report to see all findings. A separate repository or organization Actions secret named `CHECKER_GITHUB_TOKEN` is required; the default repository GITHUB_TOKEN is not enough for cross-repository policy metadata. Provision a fine-grained read-only token or GitHub App credential with access to all public organization repositories: Contents read, Metadata read, repository Administration read for interaction restrictions/outside collaborators, and requisite organization Administration/Members read for organization interaction limits. Confirm the credential can read those endpoints; never grant write permissions merely to audit. No existing secret is reused. A credential that cannot access needed organization/repository data produces UNKNOWN and nonzero exit.
 
-Workflow source is [ci/cue/ci.cue](ci/cue/ci.cue). Run `mise run ci:gen` to regenerate and `mise run ci:check` to verify exact parity. Do not edit generated YAML by hand. The checker never publishes websites or changes audited repositories.
+## Checks on pull requests
+
+The `Checks` workflow runs `ci:check`, `typecheck` and `test` on every pull request and on pushes to `main`. It has read-only access to this repository and never receives `CHECKER_GITHUB_TOKEN`, so it does not run the audit itself.
+
+Workflow sources are [ci/cue/ci.cue](ci/cue/ci.cue) (audit) and [ci/cue/checks.cue](ci/cue/checks.cue) (checks), with shared steps in [ci/cue/steps.cue](ci/cue/steps.cue). Run `mise run ci:gen` to regenerate and `mise run ci:check` to verify exact parity. Do not edit generated YAML by hand. The checker never publishes websites or changes audited repositories.
 
 See [documentation](docs/Home.md) for checks and operation details.
