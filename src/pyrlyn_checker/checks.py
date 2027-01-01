@@ -12,6 +12,7 @@ from .github import AccessError, Api, GitHubSnapshot, Snapshot, pages
 from .model import Finding, Repo, Report, load_yaml, mapping, sequence
 
 CHECKS = ("cue", "obsidian", "website", "external_pr")
+CREATION_POLICIES = ("all", "collaborators_only")
 
 
 def workflows(paths: set[str]) -> list[str]:
@@ -180,14 +181,26 @@ def creation_cap(api: Api, path: str) -> tuple[str, bool | None]:
         return "unavailable (admin-level API access may be required)", None
 
 
+def creation_policy(api: Api, repo: Repo) -> str | None:
+    """The permanent "who can open pull requests" setting; None if GitHub does not report a known value."""
+    try:
+        value = mapping(api.get(f"repos/{repo.full_name}")).get("pull_request_creation_policy")
+    except (AccessError, ValueError, OSError):
+        return None
+    return value if isinstance(value, str) and value in CREATION_POLICIES else None
+
+
 def no_temporary_limit(api: Api, repo: Repo, org: str, provenance: str, reason: str,
-                       org_cap: tuple[str, bool | None] | None) -> Finding:
+                       org_cap: tuple[str, bool | None] | None, policy: str | None) -> Finding:
     org_path = f"orgs/{org}/interaction-limits/pulls/creation-cap"
     repo_path = f"repos/{repo.full_name}/interaction-limits/pulls/creation-cap"
     org_detail, org_zero = org_cap if org_cap is not None else creation_cap(api, org_path)
     repo_detail, repo_zero = creation_cap(api, repo_path)
-    detail = f"{reason}; organization PR creation cap: {org_detail}; repository PR creation cap: {repo_detail}"
-    evidence = (provenance, org_path, repo_path)
+    detail = (f"{reason}; repository PR creation policy: {policy or 'unavailable'}; "
+              f"organization PR creation cap: {org_detail}; repository PR creation cap: {repo_detail}")
+    evidence = (f"repos/{repo.full_name}", provenance, org_path, repo_path)
+    if policy is None:
+        return Finding("external_pr", "UNKNOWN", detail + "; policy evidence missing", evidence)
     if org_zero is None or repo_zero is None:
         return Finding("external_pr", "UNKNOWN", detail + "; cap evidence incomplete", evidence)
     if org_zero or repo_zero:
@@ -203,7 +216,10 @@ def external_pr(api: Api, repo: Repo, org: str, org_limit: object, org_error: st
         return Finding("external_pr", "UNKNOWN", "Internal repositories can be enterprise-visible; membership-only PR opening not provable")
     effective: dict[str, object] = {}
     provenance = ""
-    if repo.visibility == "public":
+    policy = creation_policy(api, repo) if repo.visibility == "public" else None
+    if policy == "collaborators_only":
+        provenance = f"repos/{repo.full_name}"
+    elif repo.visibility == "public":
         if org_error:
             return Finding("external_pr", "UNKNOWN", f"Organization interaction restrictions unavailable: {org_error}")
         effective = mapping(org_limit)
@@ -212,14 +228,14 @@ def external_pr(api: Api, repo: Repo, org: str, org_limit: object, org_error: st
             provenance = f"repos/{repo.full_name}/interaction-limits"
             effective = mapping(api.get(provenance))
         if effective.get("limit") != "collaborators_only":
-            return no_temporary_limit(api, repo, org, provenance, "Public repository does not restrict opening PRs to collaborators", org_cap)
+            return no_temporary_limit(api, repo, org, provenance, "Public repository does not restrict opening PRs to collaborators", org_cap, policy)
         expires = effective.get("expires_at")
         if not isinstance(expires, str):
             return Finding("external_pr", "UNKNOWN", "Interaction restriction has no verifiable expiration", (provenance,))
         try:
             expiry = datetime.fromisoformat(expires.replace("Z", "+00:00"))
             if expiry <= (now or datetime.now(timezone.utc)):
-                return no_temporary_limit(api, repo, org, provenance, "Collaborators-only interaction restriction expired", org_cap)
+                return no_temporary_limit(api, repo, org, provenance, "Collaborators-only interaction restriction expired", org_cap, policy)
         except (ValueError, TypeError):
             return Finding("external_pr", "UNKNOWN", "Invalid expiration on interaction restriction", (provenance,))
     elif repo.visibility != "private":
@@ -228,6 +244,8 @@ def external_pr(api: Api, repo: Repo, org: str, org_limit: object, org_error: st
     outside = pages(api, endpoint)
     if outside:
         return Finding("external_pr", "FAIL", f"{len(outside)} outside collaborator(s) have access; membership-only PR restriction not met", (endpoint,))
+    if policy == "collaborators_only":
+        return Finding("external_pr", "PASS", "Repository setting lets only collaborators open pull requests; no outside collaborators", (provenance, endpoint))
     if repo.visibility == "public":
         return Finding("external_pr", "PASS", f"Temporary collaborators-only interaction restriction active through {effective['expires_at']}; no outside collaborators; not a permanent policy", (provenance, endpoint))
     return Finding("external_pr", "PASS", "Private repository; no outside collaborators reported by GitHub", (endpoint,))

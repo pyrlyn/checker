@@ -48,7 +48,7 @@ REMEDIATION = {
     "cue": "Add/fix ci/cue sources, pin CUE in mise and regenerate/check workflows.",
     "obsidian": "Create a useful docs/ vault index and fix links to substantive notes.",
     "website": "Configure a reusable Pyrlyn website workflow or complete Pages upload/deploy pipeline.",
-    "external_pr": "Review GitHub interaction restrictions and outside collaborator access; no automatic changes.",
+    "external_pr": "Let only collaborators open pull requests in the repository settings and review outside collaborator access; no automatic changes.",
 }
 
 

@@ -128,10 +128,54 @@ class Tests(unittest.TestCase):
     def test_public_no_restriction(self) -> None:
         repo = Repo("pyrlyn/rtok", "main", "public", False)
         disabled = {"enabled": False, "max_open_pull_requests": 1, "include_drafts": False}
-        finding = external_pr(Fake({"repos/pyrlyn/rtok/interaction-limits": {},
+        finding = external_pr(Fake({"repos/pyrlyn/rtok": {"pull_request_creation_policy": "all"},
+            "repos/pyrlyn/rtok/interaction-limits": {},
             "orgs/pyrlyn/interaction-limits/pulls/creation-cap": disabled,
             "repos/pyrlyn/rtok/interaction-limits/pulls/creation-cap": disabled}), repo, "pyrlyn", {}, None)
         self.assertEqual(finding.status, "FAIL")
+
+    def test_creation_policy(self) -> None:
+        repo = Repo("pyrlyn/rtok", "main", "public", False)
+        outside = "repos/pyrlyn/rtok/collaborators?affiliation=outside&per_page=100&page=1"
+        disabled = {"enabled": False, "max_open_pull_requests": 1, "include_drafts": False}
+        base: dict[str, object] = {"repos/pyrlyn/rtok/interaction-limits": {}, outside: [],
+            "orgs/pyrlyn/interaction-limits/pulls/creation-cap": disabled,
+            "repos/pyrlyn/rtok/interaction-limits/pulls/creation-cap": disabled}
+        cases: tuple[tuple[object, str, str], ...] = (
+            ({"pull_request_creation_policy": "collaborators_only"}, "PASS", "Repository setting"),
+            ({"pull_request_creation_policy": "all"}, "FAIL", "policy: all"),
+            ({}, "UNKNOWN", "policy: unavailable"),
+            ({"pull_request_creation_policy": None}, "UNKNOWN", "policy: unavailable"),
+            ({"pull_request_creation_policy": "new_value"}, "UNKNOWN", "policy: unavailable"),
+            (AccessError("403"), "UNKNOWN", "policy: unavailable"))
+        for data, expected, message in cases:
+            with self.subTest(data=data):
+                finding = external_pr(Fake({**base, "repos/pyrlyn/rtok": data}), repo, "pyrlyn", {}, None)
+                self.assertEqual(finding.status, expected)
+                self.assertIn(message, finding.message)
+                self.assertIn("repos/pyrlyn/rtok", finding.evidence)
+
+    def test_creation_policy_does_not_need_interaction_limits(self) -> None:
+        repo = Repo("pyrlyn/rtok", "main", "public", False)
+        outside = "repos/pyrlyn/rtok/collaborators?affiliation=outside&per_page=100&page=1"
+        policy = {"pull_request_creation_policy": "collaborators_only"}
+        api = Fake({"repos/pyrlyn/rtok": policy, outside: []})
+        self.assertEqual(external_pr(api, repo, "pyrlyn", {}, "HTTP 403").status, "PASS")
+        api = Fake({"repos/pyrlyn/rtok": policy, outside: [{"login": "outside"}]})
+        self.assertEqual(external_pr(api, repo, "pyrlyn", {}, None).status, "FAIL")
+        api = Fake({"repos/pyrlyn/rtok": policy})
+        self.assertEqual(guarded("external_pr", lambda: external_pr(api, repo, "pyrlyn", {}, None)).status, "UNKNOWN")
+
+    def test_temporary_limit_overrides_open_or_missing_policy(self) -> None:
+        repo = Repo("pyrlyn/rtok", "main", "public", False)
+        outside = "repos/pyrlyn/rtok/collaborators?affiliation=outside&per_page=100&page=1"
+        limit = {"limit": "collaborators_only", "expires_at": "2027-01-01T00:00:00Z"}
+        for data in ({"pull_request_creation_policy": "all"}, {}):
+            with self.subTest(data=data):
+                finding = external_pr(Fake({"repos/pyrlyn/rtok": data, outside: []}), repo, "pyrlyn", limit, None,
+                                      datetime(2026, 12, 29, tzinfo=timezone.utc))
+                self.assertEqual(finding.status, "PASS")
+                self.assertIn("Temporary", finding.message)
 
     def test_creation_cap_not_membership_ban(self) -> None:
         repo = Repo("pyrlyn/rtok", "main", "public", False)
@@ -140,7 +184,7 @@ class Tests(unittest.TestCase):
         positive = {"enabled": True, "max_open_pull_requests": 1, "include_drafts": True}
         zero = {**positive, "max_open_pull_requests": 0}
         for cap, expected in ((positive, "FAIL"), (zero, "UNKNOWN"), (AccessError("403"), "UNKNOWN")):
-            finding = external_pr(Fake({base: {}, org: positive, base+"/pulls/creation-cap": cap}), repo, "pyrlyn", {}, None)
+            finding = external_pr(Fake({"repos/pyrlyn/rtok": {"pull_request_creation_policy": "all"}, base: {}, org: positive, base+"/pulls/creation-cap": cap}), repo, "pyrlyn", {}, None)
             self.assertEqual(finding.status, expected)
 
     def test_org_limit_overrides_repo(self) -> None:
@@ -154,7 +198,7 @@ class Tests(unittest.TestCase):
 
     def test_expired_limit(self) -> None:
         repo = Repo("pyrlyn/rtok", "main", "public", False)
-        finding = external_pr(Fake({"repos/pyrlyn/rtok/interaction-limits/pulls/creation-cap": {"enabled":False,"max_open_pull_requests":1,"include_drafts":False}}), repo, "pyrlyn", {"limit":"collaborators_only","expires_at":"2026-01-01T00:00:00Z"},
+        finding = external_pr(Fake({"repos/pyrlyn/rtok": {"pull_request_creation_policy": "all"}, "repos/pyrlyn/rtok/interaction-limits/pulls/creation-cap": {"enabled":False,"max_open_pull_requests":1,"include_drafts":False}}), repo, "pyrlyn", {"limit":"collaborators_only","expires_at":"2026-01-01T00:00:00Z"},
                               None, datetime(2026, 12, 29, tzinfo=timezone.utc), ("disabled", False))
         self.assertEqual(finding.status, "FAIL")
 
